@@ -1,9 +1,20 @@
-memory.json
-hey_billy.onnx
-hey_jarvis_v0.1.tflite
-jarvis_test.wav
-perfect_bro.wav
-respeakerFirmware.bin
-testies
-bro.wav
-chatHistory.json
+.env
+/lib/device_protocol/Protocol.h
+/lib/device_protocol/Protocol.json
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Local state and generated speech
+/data/
+
+# Local models, firmware binaries and experiments
+/assets/models/
+/assets/firmware/
+/experiments/audio/
+/experiments/esp32/
+/experiments/scratch/
+
+.pio/
+/build/

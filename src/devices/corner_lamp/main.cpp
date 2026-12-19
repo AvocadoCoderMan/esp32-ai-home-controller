@@ -2,7 +2,7 @@
 
 #include <esp_now.h>
 #include <WiFi.h>
-#include "Protocol.h"
+#include "../../../lib/device_protocol/Protocol.h"
 // Variables to hold the data temporarily
 volatile bool messageReady = false; 
 uint8_t senderMac[6];

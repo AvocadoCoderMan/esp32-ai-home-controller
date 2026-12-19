@@ -29,10 +29,10 @@ flowchart LR
     subgraph Host["Host (Raspberry Pi / Linux)"]
         MAIN["main.py<br/>state machine + VAD"]
         STT["Speech-to-text<br/>(planned)"]
-        AI["AI.py<br/>LLM + tools + memory"]
+        AI["ai.py<br/>LLM + tools + memory"]
         TTS["Text-to-speech<br/>(planned)"]
         HTTP["audio_server.py<br/>HTTP file server"]
-        DEV["runDevice.py<br/>serial bridge"]
+        DEV["run_device.py<br/>serial bridge"]
     end
 
     LLM[("OpenRouter<br/>Gemini 2.5 Flash")]
@@ -51,30 +51,28 @@ flowchart LR
 1. The ESP32 hears the wake word and sends `START`, then streams raw audio (16 kHz, 16-bit, mono PCM) to UDP port 5000.
 2. `main.py` slices the stream into 30 ms frames and runs each through WebRTC VAD. After 1.5 s of silence it sends `STOP` back to the ESP32. The ESP32 also enforces its own 15 s timeout.
 3. The captured audio is transcribed to text (STT stage, planned).
-4. `AI.py` sends the text, the recent chat history and the memory bank to the LLM along with the tool definitions from `AITools.json`.
+4. `ai.py` sends the text, the recent chat history and the memory bank to the LLM along with the tool definitions from `config/ai_tools.json`.
 5. The model replies with one or more tool calls:
    - `trigger_smart_home` switches a device and includes a short `spoken_response`.
    - `save_memory` / `delete_memory` manage the long-term memory bank.
 6. Device actions are sent over USB serial to the ESP32 antenna as `MAC|CODE`, and the antenna forwards them to the target device over ESP-NOW.
-7. The spoken reply is synthesised to a WAV in `audio_output/` and played by the ESP32 (TTS stage, planned).
+7. The spoken reply is synthesised to a WAV in `data/audio_output/` and played by the ESP32 (TTS stage, planned).
 
 ## Project structure
 
 ```
 .
-├── main.py                 # Orchestrator: UDP listener, VAD, system state machine
-├── AI.py                   # LLM client, tool handling, chat history, memory
-├── audio_server.py         # HTTP server for speech WAV files (serves ./audio_output)
-├── runDevice.py            # CLI: sends one ESP-NOW command through the USB antenna
-├── eavesdropper.py         # Double-snap detector (alternative wake trigger)
-├── AITools.json            # Tool/function schemas exposed to the LLM
-├── memory.json             # Long-term memory bank (max 25 entries)
-├── chatHistory.json        # Rolling short-term history (auto-generated)
-├── audio_output/           # Generated speech files (auto-created)
-├── ESP32Antenna/
-│   └── lib/Protocol/
-│       └── Protocol.json   # Device MAC addresses and command codes (shared with firmware)
-└── .env                    # OPENROUTER_API_KEY (not committed)
+├── src/
+│   ├── host/                 # Raspberry Pi (main.py, ai.py, audio_server.py, run_device.py)
+│   ├── antenna/main.cpp      # USB to ESP-NOW bridge
+│   └── devices/corner_lamp/main.cpp
+├── lib/device_protocol/      # Protocol.h for firmware and Protocol.json for Python
+├── config/ai_tools.json      # Tool definitions sent to the model
+├── data/                     # Local memory.json, chat_history.json and audio_output/
+├── assets/                   # Local models/ and firmware/ binaries
+├── experiments/              # eavesdropper.py plus local audio/ and esp32/ experiments
+├── requirements.txt
+└── .env                      # Local OpenRouter key
 ```
 
 ### System states
@@ -93,7 +91,7 @@ flowchart LR
 
 - **Host:** Raspberry Pi or any Linux machine (the serial port defaults to `/dev/ttyACM0`)
 - **Voice node:** ESP32 with a microphone, speaker and wake-word firmware, streaming to the host over Wi-Fi
-- **Antenna:** ESP32 connected over USB, running the ESP-NOW bridge firmware (`ESP32Antenna/`), which reads `MAC|CODE\n` lines from serial
+- **Antenna:** ESP32 connected over USB, running the ESP-NOW bridge firmware (`src/antenna/`), which reads `MAC|CODE\n` lines from serial
 - **Devices:** ESP32-based switches, for example the corner lamp
 - **Microphone (optional):** USB mic on the host for the double-snap trigger
 
@@ -115,7 +113,7 @@ cd <your-repo-name>
 python -m venv .venv
 source .venv/bin/activate
 
-pip install openrouter python-dotenv pyserial numpy pyaudio webrtcvad
+python -m pip install -r requirements.txt
 ```
 
 ### Configuration
@@ -126,30 +124,33 @@ pip install openrouter python-dotenv pyserial numpy pyaudio webrtcvad
    OPENROUTER_API_KEY=your_key_here
    ```
 
-2. Create an empty memory file:
+2. The AI creates `data/memory.json` on first use if it is missing. Keep existing memory and chat history private.
+
+3. On a fresh checkout, create the local protocol files from the examples.
 
    ```bash
-   echo "{}" > memory.json
+   cp -n lib/device_protocol/Protocol.example.json lib/device_protocol/Protocol.json
+   cp -n lib/device_protocol/Protocol.example.h lib/device_protocol/Protocol.h
    ```
 
-3. Fill in `ESP32Antenna/lib/Protocol/Protocol.json` with your device MAC addresses and command codes, for example `MAC_CORNER_LAMP`, `CODE_TURN_ON` and `CODE_TURN_OFF`.
+   Replace the placeholder MAC addresses in both copies. Use the antenna's MAC for `MAC_TRANSMITTER`. Keep shared addresses and command codes in sync. Git ignores both local copies.
 
-4. Check the serial port in `runDevice.py` (`PORT = '/dev/ttyACM0'`) and the antenna's baud rate (`115200`).
+4. Check the serial port in `run_device.py` (`PORT = '/dev/ttyACM0'`) and the antenna's baud rate (`115200`).
 
 ### Running
 
 ```bash
 # Test the LLM + device control from the terminal
-python AI.py
+python src/host/ai.py
 
 # Send a raw command to a device through the antenna
-python runDevice.py <MAC_ADDRESS> <COMMAND_CODE>
+python src/host/run_device.py <MAC_ADDRESS> <COMMAND_CODE>
 
 # Tune and test the double-snap detector
-python eavesdropper.py
+python experiments/eavesdropper.py
 
 # Start the voice pipeline (UDP listener + VAD + audio server)
-python main.py
+python src/host/main.py
 ```
 
 ### Ports
@@ -163,10 +164,10 @@ python main.py
 
 | Setting | File | Default | Description |
 |---|---|---|---|
-| `MODEL` | `AI.py` | `google/gemini-2.5-flash` | Any OpenRouter model that supports tool calling |
-| `HISTORY_TTL` | `AI.py` | `1800` s | Chat history expires after this much inactivity |
-| `HISTORY_MAX` | `AI.py` | `20` | Messages kept in short-term history |
-| Memory limit | `AI.py` | `25` entries | Enforced through the system prompt |
+| `MODEL` | `ai.py` | `google/gemini-2.5-flash` | Any OpenRouter model that supports tool calling |
+| `HISTORY_TTL` | `ai.py` | `1800` s | Chat history expires after this much inactivity |
+| `HISTORY_MAX` | `ai.py` | `20` | Messages kept in short-term history |
+| Memory limit | `ai.py` | `25` entries | Enforced through the system prompt |
 | `vad.set_mode()` | `main.py` | `3` | VAD aggressiveness (0–3) |
 | `MAX_SILENCE_FRAMES` | `main.py` | `50` (1.5 s) | Silence before the stream is closed |
 | `VOLUME_THRESHOLD` | `eavesdropper.py` | `20000` | Snap sensitivity, needs tuning per mic |
@@ -174,9 +175,9 @@ python main.py
 
 ## Adding a new device
 
-1. Add its MAC address and command codes to `Protocol.json`.
-2. Add the new `action_id` values (for example `desk_power_on`) to the `trigger_smart_home` schema in `AITools.json`.
-3. Add a matching branch to `execAction()` in `AI.py`.
+1. Add its MAC address and command codes to both files in `lib/device_protocol/`.
+2. Add the new `action_id` values (for example `desk_power_on`) to the `trigger_smart_home` schema in `config/ai_tools.json`.
+3. Add a matching branch to `execAction()` in `ai.py`.
 4. Flash the device firmware so it understands the same command codes.
 
 ## Roadmap

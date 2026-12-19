@@ -10,7 +10,7 @@ After 1.5 s of silence the host sends STOP back to the ESP32.
 Also starts audio_server.py in a background thread.
 
 Status: wake word, streaming and silence detection are done. Still TODO:
-saving the WAV and STT, calling AI.py, TTS, and interrupting speech.
+saving the WAV and STT, calling ai.py, TTS, and interrupting speech.
 """
 
 import socket, threading
@@ -107,13 +107,13 @@ try:
         
         elif current_state == SystemState.INPUT_READY:
             # save the wav file and send it to stt.py to get text back
-            # send text to AI.py for ai response.
+            # send text to ai.py for ai response.
             current_state =SystemState.THINKING_SPEAKING
             print("stt starting")
         
         elif current_state == SystemState.THINKING_SPEAKING:
-            # somehow get access to AI.py output stream and tool calling
-            # TODO! remove python script execution in AI.py and implement here with threading instead of popen
+            # somehow get access to ai.py output stream and tool calling
+            # TODO! remove python script execution in ai.py and implement here with threading instead of popen
             # after each sentence, send to tts and save to audio_output
             # if stream over: currentstate = idle
             print("AI reponse")

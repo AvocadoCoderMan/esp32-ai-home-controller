@@ -1,13 +1,15 @@
 """
-AI.py - LLM "brain" of the home assistant.
+ai.py - LLM "brain" of the home assistant.
 
 Takes one line of user text (from STT, later) and asks an LLM (Gemini via
 OpenRouter) what to do. The model can answer in plain text or call tools:
-  - trigger_smart_home: switch a device (calls runDevice.py)
+  - trigger_smart_home: switch a device (calls run_device.py)
   - save_memory / delete_memory: edit the persistent key-value memory (memory.json)
 
-Chat history is stored in chatHistory.json and expires after 30 minutes.
-Tool and device IDs come from AITools.json and the ESP32 Protocol.json.
+Chat history is stored in chat_history.json and expires after 30 minutes.
+ai_tools.json lists actions the model can request. execAction() looks up
+the target MAC and command code in Protocol.json. The antenna forwards the
+code to the lamp, which uses Protocol.h to check the sender and decode it.
 
 Status: works standalone (see __main__ test). Not yet connected to main.py,
 and the reply is only printed, not yet sent to TTS.
@@ -25,21 +27,26 @@ from openrouter import OpenRouter
 import os, time, json, subprocess, random, threading
 from dotenv import load_dotenv
 from datetime import datetime
+from pathlib import Path
+import sys
 from audio_server import start_server
 
 
-load_dotenv()
+HOST_DIR = Path(__file__).resolve().parent
+ROOT = HOST_DIR.parents[1]
+DATA_DIR = ROOT / "data"
+load_dotenv(ROOT / ".env")
 
 # ── Config ────────────────────────────────────────────────────────────────────
-HISTORY_FILE   = "chatHistory.json"
+HISTORY_FILE   = DATA_DIR / "chat_history.json"
 HISTORY_TTL    = 1800          # seconds (30 min)
 HISTORY_MAX    = 20            # messages to keep
 MODEL          = "google/gemini-2.5-flash"
-TOOLS_FILE     = "AITools.json"
+TOOLS_FILE     = ROOT / "config" / "ai_tools.json"
 
-PROTOCOL_FILE = "ESP32Antenna/lib/Protocol/Protocol.json"
+PROTOCOL_FILE = ROOT / "lib" / "device_protocol" / "Protocol.json"
 protocol={}
-MEMORY_FILE ="memory.json"
+MEMORY_FILE = DATA_DIR / "memory.json"
 memory={}
 
 now = datetime.now().strftime("%A %d %B %Y, %H:%M")
@@ -49,6 +56,9 @@ with open(TOOLS_FILE, "r") as f:
     my_tools = json.load(f)
 with open(PROTOCOL_FILE, "r") as f:
     protocol = json.load(f)
+DATA_DIR.mkdir(exist_ok=True)
+if not MEMORY_FILE.exists():
+    MEMORY_FILE.write_text("{}")
 with open(MEMORY_FILE) as f:
     memory = json.load(f)
 
@@ -113,21 +123,21 @@ def send_message(history: list):
 
 def execAction(action_id):
     if(action_id=="corner_light_on"):
-        subprocess.Popen(["python", "runDevice.py", protocol["MAC_CORNER_LAMP"], protocol["CODE_TURN_ON"]])
+        subprocess.Popen([sys.executable, HOST_DIR / "run_device.py", protocol["MAC_CORNER_LAMP"], protocol["CODE_TURN_ON"]])
     elif action_id=="corner_light_off":
-        subprocess.Popen(["python", "runDevice.py", protocol["MAC_CORNER_LAMP"], protocol["CODE_TURN_OFF"]])
+        subprocess.Popen([sys.executable, HOST_DIR / "run_device.py", protocol["MAC_CORNER_LAMP"], protocol["CODE_TURN_OFF"]])
     #TODO: 
     """ elif action_id=="desk_power_off":
-      subprocess.Popen(["python", "runDevice.py", protocol["MAC_DESK_POWER"], protocol["CODE_TURN_OFF"]])
+      subprocess.Popen([sys.executable, HOST_DIR / "run_device.py", protocol["MAC_DESK_POWER"], protocol["CODE_TURN_OFF"]])
     elif action_id=="desk_power_on":
-      subprocess.Popen(["python", "runDevice.py", protocol["MAC_DESK_POWER"], protocol["CODE_TURN_ON"]]) """
+      subprocess.Popen([sys.executable, HOST_DIR / "run_device.py", protocol["MAC_DESK_POWER"], protocol["CODE_TURN_ON"]]) """
 
 
 # ── Single-shot handler ───────────────────────────────────────────────────────
 def handle(user_input: str) -> None:
     chat_history = load_history()
     chat_history.append({"role": "user", "content": user_input})
-    with open("memory.json", "r") as f:
+    with open(MEMORY_FILE, "r") as f:
                             mem = json.load(f)
     try:
         response = send_message(chat_history)
@@ -160,16 +170,16 @@ def handle(user_input: str) -> None:
                     execAction(action_data["action_id"])
 
                 elif tool_name == "save_memory":
-                    with open("memory.json", "r") as f:
+                    with open(MEMORY_FILE, "r") as f:
                         mem = json.load(f)
                     mem[action_data["key"]] = action_data["value"]
-                    with open("memory.json", "w") as f:
+                    with open(MEMORY_FILE, "w") as f:
                         json.dump(mem, f, indent=2)
                     print(f"[MEMORY] Saved: {action_data['key']} = {action_data['value']}")
                 
                 elif tool_name == "delete_memory":
                     mem.pop(action_data["key"], None)  # None = no crash if key doesn't exist
-                    with open("memory.json", "w") as f:
+                    with open(MEMORY_FILE, "w") as f:
                         json.dump(mem, f, indent=2)
                     print(f"[MEMORY] Deleted: {action_data['key']}")
 

@@ -1,0 +1,6 @@
+openrouter
+python-dotenv
+pyserial
+numpy
+pyaudio
+webrtcvad
