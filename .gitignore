@@ -12,9 +12,8 @@ __pycache__/
 # Local models, firmware binaries and experiments
 /assets/models/
 /assets/firmware/
-/experiments/audio/
-/experiments/esp32/
-/experiments/scratch/
+/experiments/
+.vscode/
 
 .pio/
 /build/
