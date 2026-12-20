@@ -1,78 +1,66 @@
-// example for  servo pressing a button
-
-#include <esp_now.h>
-#include <WiFi.h>
-#include "../../../lib/device_protocol/Protocol.h"
-// Variables to hold the data temporarily
-volatile bool messageReady = false; 
-uint8_t senderMac[6];
-uint8_t message;
-
+// The servo physically operates the corner lamp switch.
 #include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_idf_version.h>
 #include <ESP32Servo.h>
+#include "../../../lib/device_protocol/Protocol.h"
 
 Servo myServo;
-// Choose a PWM-capable pin (avoid pins 34-39 as they are input only)
-int servoPin = 9; 
-int LampOnAngle = 140;
-int LampOffAngle = 90;
+constexpr int servoPin = 9;
+constexpr int lampOnAngle = 140;
+constexpr int lampOffAngle = 90;
+QueueHandle_t commands;
+bool ready = false;
 
+#if ESP_IDF_VERSION_MAJOR >= 5
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int length) {
+    const uint8_t *mac = info ? info->src_addr : nullptr;
+#else
+void onReceive(const uint8_t *mac, const uint8_t *data, int length) {
+#endif
+    if (!mac || !data || length != 1) return;
+    if (memcmp(mac, MAC_TRANSMITTER, 6) != 0) return;
+    if (data[0] != CODE_TURN_ON && data[0] != CODE_TURN_OFF) return;
 
-
-void OnDataRecv(const uint8_t * mac, const uint8_t *incomingData, int len) {
-  // 1. Copy the data into our global variables
-  memcpy(senderMac, mac, 6);
-  message=*incomingData;
-  if(len>1){
-    // whaaat? Only singular codes for now
-    return;
-  }
-  
-  // 2. Flip the switch to tell the loop() there is work to do
-  messageReady = true; 
+    // Only the latest requested switch position matters.
+    xQueueOverwrite(commands, data);
 }
 
 void setup() {
-  //ESP-NOW:
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
+    Serial.begin(115200);
+    commands = xQueueCreate(1, sizeof(uint8_t));
+    if (!commands || !WiFi.mode(WIFI_STA)) {
+        Serial.println("Lamp setup failed");
+        return;
+    }
+    WiFi.disconnect();
+    if (esp_now_init() != ESP_OK || esp_now_register_recv_cb(onReceive) != ESP_OK) {
+        Serial.println("ESP-NOW setup failed");
+        return;
+    }
 
-  if (esp_now_init() != ESP_OK) {
-    return;
-  }
-  esp_now_register_recv_cb(OnDataRecv);
-
-
-  // Server:
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-  ESP32PWM::allocateTimer(2);
-  ESP32PWM::allocateTimer(3);
-  // Standard SG90 pulse widths are usually 500us to 2400us
-  myServo.setPeriodHertz(50);      
-  myServo.attach(servoPin, 600, 2550); 
-  // TODO:
-  Serial.begin(115200);
+    ESP32PWM::allocateTimer(0);
+    ESP32PWM::allocateTimer(1);
+    ESP32PWM::allocateTimer(2);
+    ESP32PWM::allocateTimer(3);
+    myServo.setPeriodHertz(50);
+    myServo.attach(servoPin, 600, 2550);
+    if (!myServo.attached()) {
+        Serial.println("Servo setup failed");
+        return;
+    }
+    ready = true;
 }
 
 void loop() {
-  if (messageReady == true) {
-    if (memcmp(senderMac, MAC_TRANSMITTER, 6) != 0) {
-      messageReady=false;
-      // false code 1
-      return;
+    if (!ready) {
+        delay(1000);
+        return;
     }
-
-    if(message==CODE_TURN_ON){
-      myServo.write(LampOnAngle);
+    uint8_t command;
+    if (xQueueReceive(commands, &command, portMAX_DELAY)) {
+        if (command == CODE_TURN_ON) myServo.write(lampOnAngle);
+        if (command == CODE_TURN_OFF) myServo.write(lampOffAngle);
     }
-    else if(message==CODE_TURN_OFF){
-      myServo.write(LampOffAngle);
-    }
-    else{
-      //man this broken too:
-    }
-
-    messageReady = false;
-  } 
 }
