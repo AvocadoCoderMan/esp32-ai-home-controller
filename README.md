@@ -106,13 +106,6 @@ The antenna accepts newline-terminated commands such as `02:00:00:00:00:02|1`. I
 
 The lamp accepts a single on/off byte from the configured sender address. If several commands arrive before the servo loop runs, the latest valid position wins. ESP-NOW encryption is disabled, so the sender address check alone cannot authenticate a command.
 
-Run the parser tests on Linux without an ESP32:
-
-```bash
-g++ -std=c++11 -Wall -Wextra tests/antenna_command.cpp -o /tmp/billy-command-test
-/tmp/billy-command-test
-```
-
 ### Direct device control
 
 To send a device command directly, run `python src/host/device_bridge.py <MAC_ADDRESS> <COMMAND_CODE>` with values from your local protocol file.
@@ -129,15 +122,10 @@ To send a device command directly, run `python src/host/device_bridge.py <MAC_AD
 
 Billy sends the definitions in `config/ai_tools.json` to OpenRouter. Say “test action” to request `testaction` or “turn on the corner lamp” to request `trigger_smart_home`. The terminal shows the requested function and JSON arguments, or `Tool call: none` for ordinary replies. The test runs locally. Lamp commands open the serial port on first use and wait two seconds for the antenna to boot. Subsequent requests reuse that connection. A successful write confirms only that the host wrote the packet to serial. The lamp does not send an acknowledgement. Billy sends all tool results together in one follow-up request with further tool calls disabled. Ordinary replies use one OpenRouter request.
 
-## Roadmap
+## Planned features
 
-- [ ] Record and play back a short WAV using the default Ubuntu microphone and speakers.
-- [x] Test local wake-word detection with `hey_billy.onnx`.
-- [x] Use VAD to detect the end of speech and retain the full recording for transcription.
-- [x] Send the in-memory WAV to Groq Whisper.
-- [x] Pass the transcript to `ai.handle()` and print the reply.
-- [ ] Verify lamp commands on hardware and add receiver acknowledgements.
-- [ ] Return the assistant's reply, synthesize speech and play it locally.
-- [ ] Verify the complete loop on the Raspberry Pi with the USB reSpeaker Lite.
-- [ ] Support interrupting a spoken reply.
-- [ ] Implement desk power control.
+- Use text-to-speech (TTS) to read Billy’s replies aloud.
+- Have devices send an acknowledgement after performing an action.
+- Stream AI replies as they’re generated.
+- Let users interrupt Billy mid-reply.
+- Add more smart-home actions.
