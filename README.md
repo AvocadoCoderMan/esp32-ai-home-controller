@@ -1,132 +1,95 @@
-# Self-Hosted Voice-Controlled Smart Home
+# Voice-Controlled Smart Home
 
-A privacy-conscious, DIY smart home assistant. Say a wake word to a small ESP32 microphone node, speak naturally, and a local Python server transcribes your request, lets an LLM decide what to do, and switches real devices over ESP-NOW. The assistant also keeps a small long-term memory, so it remembers facts about you between sessions.
+A DIY assistant for a Raspberry Pi with 4 GB of RAM. The goal is to say “Hey Billy”, ask for something like “turn on the corner lamp”, and hear a reply through the Pi's audio output.
 
-> **Status:** work in progress. The ESP32 audio streaming, voice-activity detection, LLM tool calling, persistent memory and device control all work on their own. The speech-to-text and text-to-speech stages that join them into one hands-free loop are still being built (see the [Roadmap](#roadmap)).
+**Current status.** Billy detects the wake word locally, sends one spoken request to Groq Whisper, then sends the transcript and recent conversation to OpenRouter. The terminal prints the reply and tool calls. Lamp requests send real commands when the antenna is connected. Speech output is planned.
 
----
-
-## Features
-
-- **Hands-free voice input.** An ESP32 node detects the wake word and streams 16 kHz mono audio to the server over UDP.
-- **Smart endpointing.** WebRTC VAD (most aggressive mode) detects when you stop talking and tells the ESP32 to close the stream, so there is no push-to-talk.
-- **LLM tool calling.** Gemini 2.5 Flash, accessed through [OpenRouter](https://openrouter.ai), decides when to control a device, save a memory or just chat. The model can be swapped with one line.
-- **Persistent memory.** The assistant stores and forgets key/value facts in `memory.json`, capped at 25 entries. The model prunes the least relevant one when the bank is full.
-- **Short-term conversation history.** The last 20 messages are kept and expire after 30 minutes of inactivity.
-- **Wireless device control.** A USB-attached ESP32 "antenna" bridges the host to devices using ESP-NOW, so there is no Wi-Fi setup, cloud or hub per device.
-- **Alternative trigger: double snap.** `eavesdropper.py` detects a double finger-snap by analysing the 15–20 kHz band with an FFT.
-- **Built-in audio hosting.** A tiny HTTP server serves generated speech WAV files to the ESP32's media player.
-
-## Architecture
+## Planned voice flow
 
 ```mermaid
-flowchart LR
-    subgraph Satellite["ESP32 voice node"]
-        MIC[Microphone + wake word]
-        SPK[Speaker / media player]
-    end
-
-    subgraph Host["Host (Raspberry Pi / Linux)"]
-        MAIN["main.py<br/>state machine + VAD"]
-        STT["Speech-to-text<br/>(planned)"]
-        AI["ai.py<br/>LLM + tools + memory"]
-        TTS["Text-to-speech<br/>(planned)"]
-        HTTP["audio_server.py<br/>HTTP file server"]
-        DEV["run_device.py<br/>serial bridge"]
-    end
-
-    LLM[("OpenRouter<br/>Gemini 2.5 Flash")]
-    ANT["ESP32 antenna<br/>(USB serial)"]
-    DEVICES["Smart devices<br/>(ESP-NOW)"]
-
-    MIC -- "UDP audio + START/STOP" --> MAIN
-    MAIN --> STT --> AI
-    AI <--> LLM
-    AI -- "device actions" --> DEV --> ANT -- ESP-NOW --> DEVICES
-    AI --> TTS --> HTTP -- "WAV over HTTP" --> SPK
+flowchart TD
+    MIC["Ubuntu microphone or USB reSpeaker Lite"] --> WAKE["Local wake-word detection"]
+    WAKE --> REC["Record until speech ends"]
+    REC --> STT["Groq Whisper"]
+    STT --> AI["ai.py"]
+    AI <--> LLM["DeepSeek V4.1 Flash 1214 via OpenRouter"]
+    AI --> OUT["Terminal reply"]
+    AI -.-> TTS["Text to speech"]
+    TTS --> SPK["Local speakers"]
+    AI --> DEV["device_bridge.py"]
+    DEV -->|USB serial| ANT["ESP32 antenna"]
+    ANT -->|ESP-NOW| LAMP["Corner lamp"]
 ```
 
-### How a request flows
+The Python host keeps one microphone stream open and checks for the wake word. After a match it records the request and uses WebRTC voice activity detection (VAD) to find the end of speech. The target audio format is 16 kHz, 16-bit mono PCM.
 
-1. The ESP32 hears the wake word and sends `START`, then streams raw audio (16 kHz, 16-bit, mono PCM) to UDP port 5000.
-2. `main.py` slices the stream into 30 ms frames and runs each through WebRTC VAD. After 1.5 s of silence it sends `STOP` back to the ESP32. The ESP32 also enforces its own 15 s timeout.
-3. The captured audio is transcribed to text (STT stage, planned).
-4. `ai.py` sends the text, the recent chat history and the memory bank to the LLM along with the tool definitions from `config/ai_tools.json`.
-5. The model replies with one or more tool calls:
-   - `trigger_smart_home` switches a device and includes a short `spoken_response`.
-   - `save_memory` / `delete_memory` manage the long-term memory bank.
-6. Device actions are sent over USB serial to the ESP32 antenna as `MAC|CODE`, and the antenna forwards them to the target device over ESP-NOW.
-7. The spoken reply is synthesised to a WAV in `data/audio_output/` and played by the ESP32 (TTS stage, planned).
+The ESP32 antenna handles device commands only. Microphone capture and playback use the host's audio devices.
+
+## What works today
+
+- **Conversation.** `src/host/ai.py` calls DeepSeek V4.1 Flash 1214 via [OpenRouter](https://openrouter.ai). It keeps the last 20 messages in RAM. A restart or 30 minutes of inactivity starts a fresh conversation.
+- **Corner lamp.** `device_bridge.py` sends a destination MAC address and command code to the antenna over USB serial. The antenna forwards the command over ESP-NOW. The receiver moves a servo.
 
 ## Project structure
 
 ```
 .
 ├── src/
-│   ├── host/                 # Raspberry Pi (main.py, ai.py, audio_server.py, run_device.py)
+│   ├── host/                 # Python host for Ubuntu and Raspberry Pi OS
 │   ├── antenna/main.cpp      # USB to ESP-NOW bridge
 │   └── devices/corner_lamp/main.cpp
 ├── lib/device_protocol/      # Protocol.h for firmware and Protocol.json for Python
-├── config/ai_tools.json      # Tool definitions sent to the model
+├── config/ai_tools.json      # Lamp and test tool definitions
 ├── data/                     # Local memory.json, chat_history.json and audio_output/
 ├── assets/                   # Local models/ and firmware/ binaries
-├── experiments/              # eavesdropper.py plus local audio/ and esp32/ experiments
 ├── requirements.txt
-└── .env                      # Local OpenRouter key
+└── .env                      # Local Groq and OpenRouter keys
 ```
 
-### System states
+## Development setup
 
-`main.py` is built around a small state machine:
-
-| State | Meaning |
-|---|---|
-| `IDLE` | Waiting for the wake word |
-| `LISTENING` | Receiving UDP audio, running VAD |
-| `INPUT_READY` | Recording finished, ready for STT |
-| `THINKING_SPEAKING` | LLM is responding while speech is generated and played |
-| `SHUTDOWN` | Hardware failsafe triggered |
-
-## Hardware
-
-- **Host:** Raspberry Pi or any Linux machine (the serial port defaults to `/dev/ttyACM0`)
-- **Voice node:** ESP32 with a microphone, speaker and wake-word firmware, streaming to the host over Wi-Fi
-- **Antenna:** ESP32 connected over USB, running the ESP-NOW bridge firmware (`src/antenna/`), which reads `MAC|CODE\n` lines from serial
-- **Devices:** ESP32-based switches, for example the corner lamp
-- **Microphone (optional):** USB mic on the host for the double-snap trigger
-
-## Getting started
-
-### Prerequisites
-
-- Python 3.10+
-- An [OpenRouter](https://openrouter.ai) API key
-- The ESP32 voice node and antenna flashed and on your network
-- On Debian/Ubuntu/Raspberry Pi OS, PyAudio needs PortAudio: `sudo apt install portaudio19-dev`
+- **Ubuntu** — Use the default microphone and speakers for development. No ESP32 hardware or API key is needed to test microphone capture.
+- **Raspberry Pi** — Use the reSpeaker Lite in USB audio mode for input and select a local output for playback.
+- **Device control** — Connect the ESP32 antenna over USB and flash the lamp receiver separately.
 
 ### Installation
 
+Use Python 3.11 and run these commands from the repository root on Ubuntu or Raspberry Pi OS.
+
 ```bash
-git clone <your-repo-url>
-cd <your-repo-name>
-
-python -m venv .venv
+sudo apt install portaudio19-dev python3-venv python3-dev
+python3.11 -m venv .venv
 source .venv/bin/activate
-
 python -m pip install -r requirements.txt
 ```
 
-### Configuration
+### Test Hey Billy
 
-1. Create a `.env` file in the project root:
+Place your custom `hey_billy.onnx` in `assets/models/`. Copy the two feature models from your development machine or download them once from openWakeWord. All three are excluded from Git.
 
-   ```env
-   OPENROUTER_API_KEY=your_key_here
-   ```
+```bash
+mkdir -p assets/models
+for model in melspectrogram embedding_model; do
+    curl -fsSL "https://github.com/dscripka/openWakeWord/releases/download/v0.5.1/$model.onnx" -o "assets/models/$model.onnx"
+done
+```
 
-2. The AI creates `data/memory.json` on first use if it is missing. Keep existing memory and chat history private.
+Set both keys in the project root’s `.env` file.
 
-3. On a fresh checkout, create the local protocol files from the examples.
+```env
+GROQ_API_KEY=your_groq_key
+OPENROUTER_API_KEY=your_openrouter_key
+```
+
+Run `python src/host/main.py` from the project root and say “Hey Billy”. Wait for the prompt, speak a short request and pause. After each reply, you have 5 seconds to start a follow-up without repeating the wake word. Nearby speech during that window can also trigger a request. Silence returns Billy to waiting for “Hey Billy”. Press Ctrl+C to stop.
+
+The recorder waits up to 5 seconds for speech. It stops after 1.2 seconds of non-speech or 20 seconds of recording. Only a detected request is sent to Groq as an in-memory WAV. No new audio file is written to disk. The microphone pauses during transcription and AI requests and resumes after the reply.
+
+The detector processes 80 ms chunks of 16 kHz mono audio locally. It starts with a score threshold of 0.5 and suppresses repeat detections for about 1.5 seconds. Adjust these in `src/host/audio/wake_word.py` after testing your microphone.
+
+### Device configuration for voice and direct control
+
+1. On a fresh checkout, create the local protocol files from the examples.
 
    ```bash
    cp -n lib/device_protocol/Protocol.example.json lib/device_protocol/Protocol.json
@@ -135,68 +98,46 @@ python -m pip install -r requirements.txt
 
    Replace the placeholder MAC addresses in both copies. Use the antenna's MAC for `MAC_TRANSMITTER`. Keep shared addresses and command codes in sync. Git ignores both local copies.
 
-4. Check the serial port in `run_device.py` (`PORT = '/dev/ttyACM0'`) and the antenna's baud rate (`115200`).
+2. Check the serial port in `device_bridge.py` (`PORT = '/dev/ttyACM0'`) and the antenna's baud rate (`115200`).
 
-### Running
+### Firmware checks
+
+The antenna accepts newline-terminated commands such as `02:00:00:00:00:02|1`. It rejects invalid MAC addresses, group addresses, oversized lines and codes outside 0–255. Setup, peer registration and send errors go to the serial console. The Python bridge does not read them yet.
+
+The lamp accepts a single on/off byte from the configured sender address. If several commands arrive before the servo loop runs, the latest valid position wins. ESP-NOW encryption is disabled, so the sender address check alone cannot authenticate a command.
+
+Run the parser tests on Linux without an ESP32:
 
 ```bash
-# Test the LLM + device control from the terminal
-python src/host/ai.py
-
-# Send a raw command to a device through the antenna
-python src/host/run_device.py <MAC_ADDRESS> <COMMAND_CODE>
-
-# Tune and test the double-snap detector
-python experiments/eavesdropper.py
-
-# Start the voice pipeline (UDP listener + VAD + audio server)
-python src/host/main.py
+g++ -std=c++11 -Wall -Wextra tests/antenna_command.cpp -o /tmp/billy-command-test
+/tmp/billy-command-test
 ```
 
-### Ports
+### Direct device control
 
-| Port | Protocol | Purpose |
-|---|---|---|
-| 5000 | UDP | Audio stream and control messages from the ESP32 |
-| 5000 | TCP/HTTP | Serves generated WAV files to the ESP32 |
+To send a device command directly, run `python src/host/device_bridge.py <MAC_ADDRESS> <COMMAND_CODE>` with values from your local protocol file.
 
 ## Configuration reference
 
 | Setting | File | Default | Description |
 |---|---|---|---|
-| `MODEL` | `ai.py` | `google/gemini-2.5-flash` | Any OpenRouter model that supports tool calling |
+| `MODEL` | `ai.py` | `deepseek/deepseek-v4.1-flash-20261214` | OpenRouter chat model |
 | `HISTORY_TTL` | `ai.py` | `1800` s | Chat history expires after this much inactivity |
 | `HISTORY_MAX` | `ai.py` | `20` | Messages kept in short-term history |
-| Memory limit | `ai.py` | `25` entries | Enforced through the system prompt |
-| `vad.set_mode()` | `main.py` | `3` | VAD aggressiveness (0–3) |
-| `MAX_SILENCE_FRAMES` | `main.py` | `50` (1.5 s) | Silence before the stream is closed |
-| `VOLUME_THRESHOLD` | `eavesdropper.py` | `20000` | Snap sensitivity, needs tuning per mic |
-| `MIN/MAX_TIME_WINDOW` | `eavesdropper.py` | `0.2 / 0.8` s | Allowed gap between the two snaps |
 
-## Adding a new device
+## Device tools
 
-1. Add its MAC address and command codes to both files in `lib/device_protocol/`.
-2. Add the new `action_id` values (for example `desk_power_on`) to the `trigger_smart_home` schema in `config/ai_tools.json`.
-3. Add a matching branch to `execAction()` in `ai.py`.
-4. Flash the device firmware so it understands the same command codes.
+Billy sends the definitions in `config/ai_tools.json` to OpenRouter. Say “test action” to request `testaction` or “turn on the corner lamp” to request `trigger_smart_home`. The terminal shows the requested function and JSON arguments, or `Tool call: none` for ordinary replies. The test runs locally. Lamp commands open the serial port on first use and wait two seconds for the antenna to boot. Subsequent requests reuse that connection. A successful write confirms only that the host wrote the packet to serial. The lamp does not send an acknowledgement. Billy sends all tool results together in one follow-up request with further tool calls disabled. Ordinary replies use one OpenRouter request.
 
 ## Roadmap
 
-- [x] ESP32 to host UDP audio streaming
-- [x] Voice-activity detection and automatic end-of-speech
-- [x] LLM tool calling with Gemini 2.5 Flash via OpenRouter
-- [x] Persistent key/value memory and rolling chat history
-- [x] ESP-NOW device control through a USB antenna
-- [x] Double-snap trigger prototype
-- [ ] Speech-to-text stage (save WAV, transcribe)
-- [ ] Stream LLM output sentence by sentence into TTS and play it back on the ESP32
-- [ ] Barge-in: interrupt the assistant mid-sentence and clear the ESP32 media queue
-- [ ] Replace `subprocess` calls with in-process threaded device control
-- [ ] Desk power control
-- [ ] Hardware failsafe handling (`SHUTDOWN`)
-- [ ] Wire the snap trigger into the main pipeline
-
-## Tech stack
-
-Python · WebRTC VAD · NumPy (FFT) · PyAudio · PySerial · OpenRouter API · Gemini 2.5 Flash · ESP32 · ESP-NOW · UDP/HTTP networking
-
+- [ ] Record and play back a short WAV using the default Ubuntu microphone and speakers.
+- [x] Test local wake-word detection with `hey_billy.onnx`.
+- [x] Use VAD to detect the end of speech and retain the full recording for transcription.
+- [x] Send the in-memory WAV to Groq Whisper.
+- [x] Pass the transcript to `ai.handle()` and print the reply.
+- [ ] Verify lamp commands on hardware and add receiver acknowledgements.
+- [ ] Return the assistant's reply, synthesize speech and play it locally.
+- [ ] Verify the complete loop on the Raspberry Pi with the USB reSpeaker Lite.
+- [ ] Support interrupting a spoken reply.
+- [ ] Implement desk power control.
