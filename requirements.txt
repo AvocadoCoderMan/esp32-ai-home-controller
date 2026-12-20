@@ -3,4 +3,6 @@ python-dotenv
 pyserial
 numpy
 pyaudio
-webrtcvad
+webrtcvad-wheels
+openwakeword==0.6.0
+groq==1.7.0
