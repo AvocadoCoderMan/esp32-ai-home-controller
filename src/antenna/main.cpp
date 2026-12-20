@@ -1,76 +1,107 @@
-// transmission esp to send esp-now requests
-
+// USB serial bridge for one-byte ESP-NOW commands.
 #include <Arduino.h>
-#include <esp_now.h>
 #include <WiFi.h>
+#include <esp_now.h>
+#include <esp_idf_version.h>
+#include "command.h"
 
-void OnDataRecv(const uint8_t *, const uint8_t *, int);
+bool ready = false;
 
-void setup() {
-  Serial.begin(115200);
-  
-  // ESP-NOW requires the WiFi to be in Station Mode
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
-  WiFi.setTxPower(WIFI_POWER_8_5dBm);
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("Error initializing ESP-NOW");
-    return;
-  }
-  
-  // Register the receive callback to pass incoming ESP-NOW packets
-  esp_now_register_recv_cb(OnDataRecv);
+// Keep the serial output out of the Wi-Fi callback.
+struct Reply {
+    uint8_t mac[6];
+    uint8_t payload[250];
+    int length;
+};
+QueueHandle_t replies;
+
+#if ESP_IDF_VERSION_MAJOR >= 5
+void onReceive(const esp_now_recv_info_t *info, const uint8_t *data, int length) {
+    const uint8_t *mac = info ? info->src_addr : nullptr;
+#else
+void onReceive(const uint8_t *mac, const uint8_t *data, int length) {
+#endif
+    Reply reply;
+    if (!mac || !data || length < 1 || static_cast<size_t>(length) > sizeof(reply.payload)) return;
+    memcpy(reply.mac, mac, 6);
+    memcpy(reply.payload, data, length);
+    reply.length = length;
+    xQueueSend(replies, &reply, 0);
 }
 
-// Callback when ESP-NOW data is received from remote nodes
-void OnDataRecv(const uint8_t * mac, const uint8_t *incomingData, int len) {
-  // Print received data back to the Python script over USB
-  for(int i=0; i<6; i++) {
-    Serial.printf("%02X", mac[i]);
-    if(i<5) Serial.print(":");
-  }
-  Serial.print("|");
-  Serial.write(incomingData, len);
-  Serial.println(); 
+void setup() {
+    Serial.begin(115200);
+    replies = xQueueCreate(4, sizeof(Reply));
+    if (!replies || !WiFi.mode(WIFI_STA)) {
+        Serial.println("Bridge setup failed");
+        return;
+    }
+    WiFi.disconnect();
+    WiFi.setTxPower(WIFI_POWER_8_5dBm);
+    if (esp_now_init() != ESP_OK || esp_now_register_recv_cb(onReceive) != ESP_OK) {
+        Serial.println("ESP-NOW setup failed");
+        return;
+    }
+    ready = true;
+}
+
+void forwardCommand(const char *line, size_t length) {
+    uint8_t target[6], code;
+    if (!parseCommand(line, length, target, code)) { // check valid mac/command and overwrite target/code to binary
+        Serial.println("Invalid MAC or command code");
+        return;
+    }
+
+    if (!esp_now_is_peer_exist(target)) {
+        esp_now_peer_info_t peer = {};
+        memcpy(peer.peer_addr, target, 6);
+        if (esp_now_add_peer(&peer) != ESP_OK) {
+            Serial.println("Could not register ESP-NOW peer");
+            return;
+        }
+    }
+    if (esp_now_send(target, &code, sizeof(code)) != ESP_OK) {
+        Serial.println("Could not queue ESP-NOW command");
+    }
 }
 
 void loop() {
-  // Check if Python sent a command over USB
-  if (Serial.available()) {
-    String command = Serial.readStringUntil('\n'); // Read until the newline
-    command.trim();
-    // Parse the command (Format expected: FF:FF:FF:FF:FF:FF|PAYLOAD)
-    int separatorIndex = command.indexOf('|');
-    if (separatorIndex > 0) {
-      String macStr = command.substring(0, separatorIndex);
-      String payload = command.substring(separatorIndex + 1);
-      // Convert MAC String to byte array
-      uint8_t targetAddress[6];
-      int values[6];
-      if (6 == sscanf(macStr.c_str(), "%x:%x:%x:%x:%x:%x", &values[0], &values[1], &values[2], &values[3], &values[4], &values[5])) {
-        for (int i = 0; i < 6; ++i) {
-          targetAddress[i] = (uint8_t) values[i];
-        }
-        
-        // Register the peer temporarily
-        esp_now_peer_info_t peerInfo = {};
-        memcpy(peerInfo.peer_addr, targetAddress, 6);
-        peerInfo.channel = 0;  
-        peerInfo.encrypt = false;
-        
-        if (!esp_now_is_peer_exist(targetAddress)) {
-          esp_now_add_peer(&peerInfo);
-        }
-        
-        // Send the payload over ESP-NOW
-        // 1. Convert the text string into a mathematical integer
-        int mathValue = payload.toInt();
-        // 2. Squash it into a single byte (0-255, perfect for servo angles or simple codes)
-        uint8_t rawByte = (uint8_t)mathValue;
-        // 3. Send the raw byte over ESP-NOW instead of the text string
-        esp_now_send(targetAddress, &rawByte, sizeof(rawByte));
-      }
+    if (!ready) {
+        delay(1000);
+        return;
     }
-  }
-  delay(1);
-} 
+
+    static char line[22];  // 17 MAC characters, separator, 3 digits, optional CR
+    static size_t length = 0;
+    static bool overflow = false;
+    while (Serial.available()) { // send command to devices
+        int c = Serial.read();
+        if (c < 0) break;
+        if (c == '\n') {
+            if (overflow) {
+                Serial.println("Serial command too long");
+            }
+            else {
+                if (length && line[length - 1] == '\r') --length;
+                forwardCommand(line, length);
+            }
+            length = 0;
+            overflow = false;
+        }
+        else if (length < sizeof(line)) {
+            line[length++] = static_cast<char>(c);
+        }
+        else {
+            // Discard the whole line so a valid-looking suffix can't run.
+            overflow = true;
+        }
+    }
+
+    Reply reply;
+    if (xQueueReceive(replies, &reply, 0)) {
+        for (int i = 0; i < 6; ++i) Serial.printf("%02X%c", reply.mac[i], i < 5 ? ':' : '|');
+        Serial.write(reply.payload, reply.length);
+        Serial.println();
+    }
+    delay(1);
+}
